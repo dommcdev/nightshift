@@ -1,5 +1,19 @@
 import { expect, test } from "bun:test"
-import { codexWindow, minute, resetAt, startTime, step, type Plan, type Snapshot } from "./engine.ts"
+import {
+  codexWindow,
+  minute,
+  policy,
+  startTime,
+  step,
+  type Plan,
+  type Snapshot,
+  type Failure,
+} from "./engine.ts"
+
+function resetAt(error: Failure, at: number, mode: Plan["mode"]) {
+  const result = policy({ ...plan, mode }, error, at)
+  return result?.action === "wait" ? result.reset : undefined
+}
 
 const now = Date.parse("2026-12-12T23:09:00Z")
 const reset = Date.parse("2026-12-13T03:40:00Z")
@@ -68,9 +82,9 @@ test("Codex subscription evidence and Google daily limit", () => {
     "x-codex-primary-used-percent": "100",
     "x-codex-primary-reset-at": String(reset / 1000),
   })
-  expect(resetAt({ ...error, windowReset: codexWindow(headers) }, now, "five-hour")).toBe(reset)
+  expect(resetAt({ ...error, windowReset: codexWindow(headers)?.reset }, now, "five-hour")).toBe(reset)
   headers.set("x-codex-primary-window-minutes", "10080")
-  expect(codexWindow(headers)).toBeUndefined()
+  expect(codexWindow(headers)).toEqual({ reset, kind: "weekly" })
   expect(
     resetAt(
       { message: "You've reached today's Gemini usage limit for this model. It resets in 5h 18m." },
@@ -78,6 +92,68 @@ test("Codex subscription evidence and Google daily limit", () => {
       "provider",
     ),
   ).toBe(now + 318 * minute)
+})
+const weekly = {
+  ...failure,
+  error: { message: "You've hit your weekly limit · resets Dec 18, 3pm (America/Chicago)" },
+}
+const longPlan: Plan = {
+  ...plan,
+  expires: now + 192 * 60 * minute,
+  policies: { weekly: "wait", daily: "wait" },
+}
+test("weekly and daily waits preserve the five-hour counter across restarts", () => {
+  const sent = persist(step(longPlan, null, idle))
+  const pending = step(longPlan, sent, weekly)
+  const due = Date.parse("2026-12-18T21:01:00Z")
+  expect(pending.state).toMatchObject({ phase: "waiting", kind: "weekly", hits: 0, due })
+  expect(step(longPlan, persist(pending), { ...weekly, now: due - 1 })).not.toHaveProperty("send")
+  const resume = step(longPlan, persist(pending), { ...weekly, now: due })
+  expect(resume).toHaveProperty("send")
+  const next = step(longPlan, persist(resume), {
+    ...weekly,
+    id: "daily",
+    time: due + minute,
+    now: due + minute,
+    error: { message: "Daily limit reached. Resets in 2h." },
+  })
+  expect(next.state).toMatchObject({ hits: 0, kind: "daily", due: due + 122 * minute })
+  expect(step(plan, sent, weekly)).toMatchObject({ done: true, state: { phase: "stopped: weekly" } })
+  expect(step({ ...plan, policies: { weekly: "wait" } }, sent, weekly)).toMatchObject({
+    done: true,
+    state: { phase: "reset after deadline" },
+  })
+})
+test("next January, unknown dates, and weekly errors with no reset", () => {
+  const at = Date.parse("2026-12-30T12:00:00Z")
+  expect(
+    policy(longPlan, { message: "Weekly limit resets Jan 2, 12:30am (America/Chicago)" }, at)?.reset,
+  ).toBe(Date.parse("2027-01-02T06:30:00Z"))
+  for (const message of ["weekly limit", "weekly limit resets Feb 31, 1pm (UTC)"]) {
+    expect(
+      step(longPlan, persist(step(longPlan, null, idle)), { ...weekly, error: { message } }),
+    ).toMatchObject({ done: true, state: { phase: "unknown reset time" } })
+  }
+})
+test("switch is persisted before dispatch, never overrides takeover and does not loop", () => {
+  const p: Plan = { ...plan, policies: { weekly: "switch:other/chat" } }
+  const intent = step(p, persist(step(p, null, idle)), weekly)
+  expect(intent.state).toMatchObject({ phase: "switching", target: "other/chat", hits: 0 })
+  expect(step(p, persist(intent), { ...weekly, changed: true })).toHaveProperty("done", true)
+  expect(step(p, persist(intent), weekly)).not.toHaveProperty("send")
+  const sent = step(p, persist(intent), { ...weekly, model: "other/chat" })
+  expect(sent).toHaveProperty("send")
+  expect(step(p, persist(sent), { ...weekly, model: "other/chat", id: "another" })).toMatchObject({
+    done: true,
+    state: { phase: "fallback exhausted" },
+  })
+  expect(
+    step(
+      { ...p, limits: 1, policies: { fiveHour: "switch:other/chat" } },
+      persist(step(p, null, idle)),
+      failure,
+    ),
+  ).toMatchObject({ done: true, state: { phase: "limit reached" } })
 })
 test("restored jobs wait, count distinct windows, send exactly one resume and stop", () => {
   const first = step(plan, null, idle)

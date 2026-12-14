@@ -2,12 +2,13 @@ import type { Plugin } from "@opencode/plugin"
 import {
   codexWindow,
   minute,
-  resetAt,
+  policy,
   startTime,
   step,
   type Plan,
   type State,
   type Failure,
+  type Policies,
 } from "./engine.ts"
 
 const code = `const result = JSON.parse(await tools.nightshift.check({}))
@@ -23,7 +24,14 @@ type Request = {
   timezone?: string
   mode?: Plan["mode"]
   hours?: number
+  policies?: Policies
 }
+const kinds = ["fiveHour", "daily", "weekly"] as const
+const rule = {
+  type: "string",
+  pattern: "^(wait|stop|switch:[^/\\s]+/\\S+)$",
+  description: "wait, stop, or switch:providerID/modelID (only when explicitly requested)",
+} as const
 const stamp = (value: unknown) => (value ? new Date(JSON.parse(JSON.stringify(value))).getTime() : 0)
 const modelKey = (model?: { providerID: string; id: string }) =>
   model ? `${model.providerID}/${model.id}` : ""
@@ -33,6 +41,12 @@ export default {
   id: "nightshift",
   async setup(ctx) {
     const automation = ctx.experimental.automation
+    async function fallback(key: string) {
+      const models = await ctx.model.list({ types: ["chat"] })
+      const model = models.data.find((m) => modelKey(m) === key)
+      if (!model) throw Error(`Unavailable fallback model: ${key}`)
+      return { providerID: model.providerID, id: model.id }
+    }
     async function jobs(sessionID: SessionID) {
       const rows = await automation.list({ sessionID })
       return rows.flatMap((row) =>
@@ -45,7 +59,19 @@ export default {
     }
 
     async function schedule(sessionID: SessionID, req: Request) {
-      const { task, limits, timezone = zone, mode = "five-hour", hours = limits * 5 + 1 } = req
+      const { task, limits, timezone = zone, mode = "five-hour", policies } = req
+      const hours =
+        req.hours ??
+        limits * 5 + 1 + (policies?.weekly === "wait" ? 169 : 0) + (policies?.daily === "wait" ? 25 : 0)
+      for (const [kind, value] of Object.entries(policies ?? {})) {
+        if (
+          !kinds.some((k) => k === kind) ||
+          typeof value !== "string" ||
+          !new RegExp(rule.pattern).test(value)
+        )
+          throw Error(`Invalid policy for ${kind}`)
+        if (value.startsWith("switch:")) await fallback(value.slice(7))
+      }
       if (
         !task?.trim() ||
         !Number.isInteger(limits) ||
@@ -74,6 +100,8 @@ export default {
           mode,
           limits,
           user,
+          zone: timezone,
+          ...(policies && { policies }),
           model: modelKey(session.model),
           expires: start + hours * 60 * minute,
         }
@@ -99,8 +127,9 @@ export default {
     })
     await ctx.session.hook("http.response", async (event) => {
       if (event.response.status !== 429 || event.model.providerID !== "openai") return
-      const reset = codexWindow(event.response.headers)
-      if (reset) await ctx.storage.set(`window/${event.sessionID}`, { reset, at: Date.now() })
+      const hint = codexWindow(event.response.headers)
+      if (hint) await ctx.storage.set(`window/${event.sessionID}`, { ...hint, at: Date.now() })
+      else await ctx.storage.remove(`window/${event.sessionID}`)
     })
     async function evidence(sessionID: SessionID, error: Failure, at: number) {
       if (
@@ -109,8 +138,11 @@ export default {
         )
       )
         return error
-      const hint = (await ctx.storage.get(`window/${sessionID}`)) as { at: number; reset: number } | undefined
-      return hint && Math.abs(at - hint.at) < minute ? { ...error, windowReset: hint.reset } : error
+      const hint = (await ctx.storage.get(`window/${sessionID}`)) as
+        { at: number; reset: number; kind?: Failure["kind"] } | undefined
+      return hint && Math.abs(at - hint.at) < minute
+        ? { ...error, windowReset: hint.reset, kind: hint.kind }
+        : error
     }
     // Don't let automatic provider retries consume another window before the scheduler sees the failure.
     await ctx.session.hook("retry", async (event) => {
@@ -118,7 +150,7 @@ export default {
       const job = (await jobs(event.sessionID)).find(
         (j) => j.status === "active" && j.progress?.phase === "running",
       )
-      if (job && resetAt(await evidence(event.sessionID, event.error, Date.now()), Date.now(), job.plan.mode))
+      if (job && policy(job.plan, await evidence(event.sessionID, event.error, Date.now()), Date.now()))
         event.decision = { retry: false }
     })
 
@@ -138,7 +170,23 @@ export default {
           }
           const match = /^(\S+)\s+(\d+)\s+([\s\S]+)/.exec(prompt.text.trim())
           if (!match) throw Error("Usage: /nightshift <midnight|now|HH:MM|YYYY-MM-DDTHH:MM> <windows> <task>")
-          await schedule(sessionID, { start: match[1], limits: Number(match[2]), task: match[3] })
+          let task = match[3]
+          const options: Pick<Request, "policies" | "hours"> = {}
+          while (task.startsWith("--")) {
+            const flag = /^--(five-hour|daily|weekly|hours)=(\S+)\s+([\s\S]+)/.exec(task)
+            if (!flag)
+              throw Error(
+                "Use --weekly=wait, --daily=stop, --five-hour=switch:provider/model or --hours=192 before the task",
+              )
+            if (flag[1] === "hours") options.hours = Number(flag[2])
+            else
+              options.policies = {
+                ...options.policies,
+                [flag[1] === "five-hour" ? "fiveHour" : flag[1]]: flag[2],
+              }
+            task = flag[3]
+          }
+          await schedule(sessionID, { start: match[1], limits: Number(match[2]), task, ...options })
         },
       })
     })
@@ -161,7 +209,8 @@ export default {
               type: "integer",
               minimum: 1,
               maximum: 30,
-              description: "Stop on this many distinct limit hits, or earlier on completion",
+              description:
+                "Stop on this many distinct counted hits, before switching or waiting. Explicit daily/weekly policies do not consume this budget.",
             },
             timezone: { type: "string", description: `IANA timezone, default ${zone}` },
             mode: {
@@ -170,9 +219,17 @@ export default {
               description:
                 "Default five-hour requires explicit window evidence. provider accepts other subscription resets, including daily.",
             },
+            policies: {
+              type: "object",
+              additionalProperties: false,
+              description:
+                "Independent window policies. By default wait for five-hour resets and stop on daily/weekly limits. Specify exact fallback only for an explicit model switch.",
+              properties: { fiveHour: rule, daily: rule, weekly: rule },
+            },
             hours: {
               type: "number",
-              description: "Deadline for new dispatches after start, default 5 × limits + 1 hours",
+              description:
+                "Deadline for dispatches after start. Default 5 × limits + 1 hours, plus 169h for weekly wait and 25h for daily wait.",
             },
           },
         },
@@ -198,6 +255,8 @@ export default {
                 status: j.status,
                 start: new Date(j.plan.start),
                 limits: j.plan.limits,
+                policies: j.plan.policies,
+                expires: new Date(j.plan.expires),
                 progress: j.progress,
               })),
             ),
@@ -206,7 +265,8 @@ export default {
       })
       editor.add({
         name: "check",
-        description: "Internal read-only scheduled check. Only callable by Nightshift automations.",
+        description:
+          "Scheduled check for Nightshift automations. Can apply the job's configured model fallback.",
         options: { namespace: "nightshift", codemode: true },
         input: empty,
         async execute(_, call) {
@@ -230,7 +290,9 @@ export default {
           const idle = messages.findLast((m) => m.type === "idle")
           const error = idle?.error ?? last?.error
           const time = stamp(idle?.time.created ?? last?.time.completed ?? last?.time.created)
+          const model = modelKey(session.model)
           const result = step(plan, progress ?? null, {
+            model: model || modelKey(last?.model),
             now,
             busy,
             own,
@@ -238,13 +300,26 @@ export default {
             changed:
               owner === "user" ||
               !!session.time.archived ||
-              modelKey(session.model) !== plan.model ||
+              (model !== (progress?.model ?? plan.model) && model !== progress?.target) ||
               (!busy && !!user && !own && user.id !== plan.user),
             failed: session.outcome === "failed" || !!error,
             error: error && (await evidence(sessionID, error, time)),
             id: idle?.id ?? last?.id,
             time,
           })
+          // Persist switch intent one tick before changing models. A restart after
+          // switchModel can then confirm the target without repeating the switch.
+          if (!busy && progress?.target && result.state.phase === "switching" && model !== progress.target) {
+            const target = await fallback(progress.target)
+            const current = await ctx.session.get({ sessionID })
+            if (
+              modelKey(current.model) === model &&
+              stamp(current.time.busy) === stamp(session.time.busy) &&
+              (await ctx.storage.get(`owner/${job.id}`)) !== "user" &&
+              Date.now() < plan.expires
+            )
+              await ctx.session.switchModel({ sessionID, model: target })
+          }
           return { content: JSON.stringify(result) }
         },
       })
