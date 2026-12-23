@@ -21,7 +21,7 @@ type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"]
 type Request = {
   task?: string
   start?: string
-  limits?: number
+  resets?: number
   timezone?: string
   mode?: Plan["mode"]
   hours?: number
@@ -60,7 +60,7 @@ export default {
     }
 
     async function schedule(sessionID: SessionID, req: Request, attached = false) {
-      const { task, limits, timezone = zone, mode = "five-hour", policies } = req
+      const { task, resets = 2, timezone = zone, mode = "five-hour", policies } = req
       const hours = req.hours ?? 720
       for (const [kind, value] of Object.entries(policies ?? {})) {
         if (
@@ -73,13 +73,15 @@ export default {
       }
       if (
         (!attached && !task?.trim()) ||
-        (limits !== undefined && (!Number.isInteger(limits) || limits < 1 || limits > 30)) ||
+        !Number.isInteger(resets) ||
+        resets < 0 ||
+        resets > 30 ||
         !Number.isFinite(hours) ||
         hours < 1 ||
         hours > 720 ||
         !["provider", "five-hour"].includes(mode)
       )
-        throw Error("Specify a task, 1–30 windows and 1–720 hours")
+        throw Error("Specify a task, 0–30 resets and 1–720 hours")
       if (creating.has(sessionID)) throw Error("Schedule already being created")
       creating.add(sessionID)
       try {
@@ -94,13 +96,13 @@ export default {
           ...(attached ? { attached } : { task }),
           start,
           mode,
-          ...(limits && { limits }),
+          limits: resets && resets + 1,
           zone: timezone,
           ...(policies && { policies }),
           expires: Math.max(start, now) + hours * 60 * minute,
         }
         const old = await jobs(sessionID)
-        const until = limits ? `stop after ${limits} limit(s)` : "until cancelled"
+        const until = resets ? `through ${resets} reset(s)` : "until cancelled"
         const job = await automation.create({
           sessionID,
           name: `Nightshift · ${(session.title ?? sessionID).slice(0, 60)} · ${until}`,
@@ -157,14 +159,14 @@ export default {
       editor.add({
         name: "nightshift",
         description:
-          "Work through limit resets: /nightshift task, /nightshift midnight 2 task (start at midnight, stop after 2 limits), or /nightshift cancel",
+          "Work through limit resets: /nightshift task, /nightshift midnight 3 task (start at midnight, work through 3 resets), or /nightshift cancel",
         async execute({ sessionID, prompt }) {
           if (prompt.text.trim() === "cancel") {
             await cancel(sessionID)
             return
           }
           const match = /^(?:(now|midnight|\d\d:\d\d|\d{4}-\S+)\s+)?(?:(\d+)\s+)?([\s\S]+)/.exec(prompt.text.trim())
-          if (!match) throw Error("Usage: /nightshift [midnight|HH:MM|YYYY-MM-DDTHH:MM] [limits] <task>")
+          if (!match) throw Error("Usage: /nightshift [midnight|HH:MM|YYYY-MM-DDTHH:MM] [resets] <task>")
           let task = match[3]
           const options: Pick<Request, "policies" | "hours"> = {}
           while (task.startsWith("--")) {
@@ -181,7 +183,7 @@ export default {
               }
             task = flag[3]
           }
-          await schedule(sessionID, { start: match[1], limits: match[2] ? Number(match[2]) : undefined, task, ...options })
+          await schedule(sessionID, { start: match[1], resets: match[2] ? Number(match[2]) : undefined, task, ...options })
         },
       })
     })
@@ -189,7 +191,7 @@ export default {
       editor.add({
         name: "nightshift_schedule",
         description:
-          "Keep this session working through usage limit resets, when the user asks for that. By default work starts now: omit start, call this once, then do the work in this same turn; the session is told to continue after each reset. Set start only if the user asked to begin later; then end the turn without starting the task. It stays on across turns, user messages and interruptions until cancelled: when the user asks to cancel or stop it, call tools.nightshift.cancel({}) in execute. Don't cancel it on your own, including when the task is done.",
+          "Keep this session working through usage limit resets, when the user asks for that. By default work starts now: omit start, call this once, then do the work in this same turn; the session is told to continue after each reset. Set start only if the user asked to begin later; then end the turn without starting the task. It stays on across turns, user messages and interruptions until its reset count is used up or it is cancelled: when the user asks to cancel or stop it, call tools.nightshift.cancel({}) in execute. Don't cancel it on your own, including when the task is done.",
         input: {
           type: "object",
           additionalProperties: false,
@@ -203,19 +205,19 @@ export default {
               description:
                 "Omit to start now. Only for a later start the user asked for: midnight, HH:MM or YYYY-MM-DDTHH:MM",
             },
-            limits: {
+            resets: {
               type: "integer",
-              minimum: 1,
+              minimum: 0,
               maximum: 30,
               description:
-                "Only if the user gave a number: end the job at this many limit hits. Omit to continue until cancelled.",
+                "Only if the user gave a number: how many limit resets to work through. The next limit hit after that ends the job. Default 2. 0 means no count, for a user who wants it to continue until cancelled.",
             },
             timezone: { type: "string", description: `IANA timezone, default ${zone}` },
             mode: {
               type: "string",
               enum: ["five-hour", "provider"],
               description:
-                "What limits counts. Default five-hour leaves out daily and weekly limits; provider counts them too, unless they have a policy.",
+                "Which limits count toward resets. Default five-hour leaves out daily and weekly limits; provider counts them too, unless they have a policy.",
             },
             policies: {
               type: "object",
@@ -303,6 +305,7 @@ export default {
             failed: session.outcome === "failed" || !!error,
             error: error && (await evidence(sessionID, error, time)),
             id: idle?.id ?? last?.id,
+            started: stamp(session.time.busy),
             time,
           })
           // Persist switch intent one tick before changing models. A restart after

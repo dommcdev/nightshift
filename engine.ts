@@ -181,6 +181,7 @@ export type Plan = {
   // Work began in the turn that created the job, so there is no first prompt to send.
   attached?: boolean
   start: number
+  // The hit that ends the job: one more than the resets to work through. 0 for no count.
   limits?: number
   mode: "five-hour" | "provider"
   expires: number
@@ -198,6 +199,8 @@ export type State = {
   kind?: Kind | "provider"
   model?: string
   target?: string
+  // Prompts sent against a limit that gave no reset time. Unset when not blocked by one.
+  tries?: number
 }
 export type Snapshot = {
   now: number
@@ -207,6 +210,8 @@ export type Snapshot = {
   failed: boolean
   error?: Failure
   id?: string
+  // When the last turn started and ended.
+  started: number
   time: number
   model?: string
 }
@@ -219,9 +224,9 @@ export const initial = (plan: Plan): State =>
 export function step(plan: Plan, previous: State | null, s: Snapshot) {
   const state: State = previous ? { ...previous } : initial(plan)
   const end = (phase: string) => ({ state: { ...state, phase }, done: true })
-  const watch = (phase = "watching") => ({ state: { ...state, phase, due: null, target: undefined } })
+  const watch = () => ({ state: { ...state, phase: "watching", due: null, target: undefined } })
   const send = (prompt: string) => ({
-    state: { ...watch().state, sends: state.sends + 1, sentAt: s.now },
+    state: { ...watch().state, sends: state.sends + 1, sentAt: s.now, tries: state.tries === undefined ? undefined : state.tries + 1 },
     send: { prompt },
   })
   if (s.now >= plan.expires) return end("expired")
@@ -241,7 +246,10 @@ export function step(plan: Plan, previous: State | null, s: Snapshot) {
 
   // A newer turn ended, so any earlier wait no longer applies.
   const limit = s.failed && !s.interrupted && s.error && policy(plan, s.error, s.time)
-  if (!limit) return watch()
+  if (!limit) {
+    state.tries = undefined
+    return watch()
+  }
   const { action, reset, counted } = limit
   state.failure = s.id
   state.model = s.model
@@ -249,14 +257,20 @@ export function step(plan: Plan, previous: State | null, s: Snapshot) {
   if (action === "stop") return end(`stopped: ${state.kind}`)
   const key = `${s.model}:${state.kind}`
   const prior = state.resets?.[key]
-  const fresh = !prior || !reset || reset > prior + 2 * minute
+  // Without a reset time, a retry that fails right away is still the same limit.
+  const fresh = reset
+    ? !prior || reset > prior + 2 * minute
+    : state.tries === undefined || s.time - s.started > 5 * minute
+  state.tries = reset ? undefined : fresh ? 0 : state.tries
   if (counted && fresh) state.hits++
   if (reset) state.resets = { ...state.resets, [key]: Math.max(prior ?? 0, reset) }
   if (plan.limits && state.hits >= plan.limits) return end("limit reached")
   if (action.startsWith("switch:") && action.slice(7) !== s.model)
     return { state: { ...state, phase: "switching", target: action.slice(7), due: null } }
-  if (!reset) return watch("watching: unknown reset time")
+  if (!reset && state.tries! >= 20) return watch()
   // Failing again in a window that should have reset means the reset time was wrong, so back off.
-  const due = Math.max(state.resets![key] + minute, s.time + (fresh ? 2 : 15) * minute)
+  const due = reset
+    ? Math.max(state.resets![key] + minute, s.time + (fresh ? 2 : 15) * minute)
+    : s.time + 30 * minute
   return { state: { ...state, phase: "waiting", due, target: undefined } }
 }

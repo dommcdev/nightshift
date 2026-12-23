@@ -35,7 +35,7 @@ try {
   const attached = list()[0]
   assert.equal(attached.action.args.attached, true)
   assert(JSON.stringify(api("get", session + "/message?limit=200")).split("NIGHTSHIFT_WORK").length > 3)
-  assert.equal(attached.action.args.limits, undefined)
+  assert.equal(attached.action.args.limits, 3)
   api("post", session + "/prompt", { text: "Reply with only OK." })
   api("post", `experimental/session/${sid}/wait`)
   assert.equal(run(attached.id).status, "active")

@@ -31,6 +31,7 @@ const idle: Snapshot = {
   archived: false,
   interrupted: false,
   failed: false,
+  started: now,
   time: now,
 }
 const failure = {
@@ -100,7 +101,7 @@ test("later starts wait for their time and an idle session, then send the task o
   expect(first).toHaveProperty("send", { prompt: plan.task })
   expect(step(plan, persist(first), { ...failure, time: now - 1 })).not.toHaveProperty("send")
 })
-test("resumes once after each reset, with no limit count by default", () => {
+test("resumes once after each reset, without a limit count", () => {
   let state = start
   for (const n of [0, 1, 2, 3]) {
     const reset = now + (n + 1) * 300 * minute
@@ -125,7 +126,6 @@ test("finished turns, interruptions and other errors keep the job on without pro
     { id: "done" },
     { id: "esc", interrupted: true, failed: true, error: claude },
     { id: "bad", failed: true, error: { message: "context length exceeded" } },
-    { id: "unknown", failed: true, error: { message: "usage limit reached" } },
   ]) {
     const result = step(open, start, { ...idle, ...s, now: now + minute, time: now + minute })
     expect(result).not.toHaveProperty("send")
@@ -149,6 +149,39 @@ test("a user message during a wait never cancels the job", () => {
   expect(answered.state.phase).toBe("watching")
   expect(answered).not.toHaveProperty("done")
   expect(step(open, persist(answered), { ...idle, ...later, now: reset + minute })).not.toHaveProperty("send")
+})
+test("retry every 30 minutes without a reset time, counting one blocked limit once", () => {
+  const chatgpt = {
+    type: "provider.chatgpt-limit",
+    message: "ChatGPT usage limit reached. Check ChatGPT Settings → Usage for details.",
+    response: {
+      body: '{"type":"error","error":{"message":"The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.","type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded"}}',
+    },
+  }
+  const p = { ...open, limits: 2 }
+  let state = start
+  let time = now + minute
+  for (const id of ["a", "b", "c", "d"]) {
+    const hit = { ...failure, error: chatgpt, id, started: time, time, now: time }
+    state = persist(step(p, state, hit))
+    expect(state).toMatchObject({ phase: "waiting", hits: 1, due: time + 30 * minute })
+    expect(step(p, state, { ...hit, now: time + 29 * minute })).not.toHaveProperty("send")
+    time += 30 * minute
+    const retry = step(p, state, { ...hit, now: time })
+    expect(retry).toHaveProperty("send", { prompt: "Continue" })
+    state = persist(retry)
+  }
+  // Give up after 20 prompts, but stay on.
+  const tired = { ...state, tries: 20 }
+  const last = step(p, tired, { ...failure, error: chatgpt, id: "z", started: time, time, now: time })
+  expect(last.state).toMatchObject({ phase: "watching", hits: 1 })
+  expect(last).not.toHaveProperty("done")
+  expect(state.tries).toBe(4)
+  // The last retry worked for two hours, so this is a second limit.
+  const end = time + 120 * minute
+  expect(
+    step(p, state, { ...failure, error: chatgpt, id: "e", started: time, time: end, now: end }),
+  ).toMatchObject({ done: true, state: { phase: "limit reached", hits: 2 } })
 })
 test("weekly resets are waited out and don't count as five-hour limits", () => {
   const due = Date.parse("2026-12-18T21:01:00Z")

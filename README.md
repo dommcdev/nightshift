@@ -7,13 +7,13 @@ top-level session, with no daemon, extra credentials or model calls for polling.
 
 Ask an agent: “Refactor the importer and run the tests. Keep going through
 limit resets.” It turns on auto-resume and starts working in the same turn;
-after each reset the session gets “Continue”. To start later or stop at some
-point, say so: “Start at midnight, stop after two limits.” Or skip the planning
-model call:
+after a reset the session gets “Continue”. By default it works through two
+resets. To start later or use another count, say so: “Start at midnight, work
+through four resets.” Or skip the planning model call:
 
 ```
 /nightshift Refactor the importer and run the tests.
-/nightshift midnight 2 Refactor the importer and run the tests.
+/nightshift midnight 4 Refactor the importer and run the tests.
 /nightshift 3 --weekly=switch:openai/gpt-6.3-astra --hours=24 Finish the tests.
 /nightshift cancel
 ```
@@ -34,8 +34,8 @@ usage limit. If you send a message during a wait and it gets answered, there is
 nothing to resume, so it goes back to watching.
 
 It also ends when the session is archived, after 720 hours (`hours` or
-`--hours` sets less), and at a requested limit count: with 2, the second limit
-hit ends it. Cancelling does not stop a turn that is already running.
+`--hours` sets less), and at its reset count. The default is 2: it resumes after
+two resets and the third limit hit ends it. A count of 0 means until cancelled. Cancelling does not stop a turn that is already running.
 
 `nightshift.status` returns the session's job state.
 
@@ -46,11 +46,13 @@ Every reset is waited out by default. `--five-hour`, `--daily` and `--weekly`
 or `switch:providerID/modelID`. A switch stays on the new model, and waits if
 that model hits the same limit. No model is chosen automatically.
 
-A limit count leaves out daily and weekly limits. The tool's `mode: "provider"`
+The reset count leaves out daily and weekly limits. The tool's `mode: "provider"`
 counts them too, unless they have a policy.
 
-A resume needs a reset time from the error or the OpenAI usage headers. Without
-one the job stays on, but you have to continue the session yourself. Bare 429s
+The reset time comes from the error or the OpenAI usage headers. Without one, as
+in some ChatGPT errors, the job sends “Continue” every 30 minutes, at most 20 times,
+then waits for you to message the session. Retries that fail right
+away count as the same limit hit. Bare 429s
 are left to OpenCode's own retries. Provider formats may change; tests use
 observed Claude messages and simulated OpenAI/Google errors.
 
