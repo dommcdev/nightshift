@@ -177,7 +177,9 @@ export function policy(plan: Plan, error: Failure, at: number) {
 }
 
 export type Plan = {
-  task: string
+  task?: string
+  // Work began in the turn that created the job, so there is no first prompt to send.
+  attached?: boolean
   start: number
   limits: number
   mode: "five-hour" | "provider"
@@ -213,7 +215,11 @@ export type Snapshot = {
   model?: string
 }
 export function step(plan: Plan, previous: State | null, s: Snapshot) {
-  const state: State = previous ? { ...previous } : { phase: "scheduled", hits: 0, sends: 0, due: plan.start }
+  const state: State = previous
+    ? { ...previous }
+    : plan.attached
+      ? { phase: "running", hits: 0, sends: 1, sentAt: plan.start }
+      : { phase: "scheduled", hits: 0, sends: 0, due: plan.start }
   const end = (phase: string) => ({ state: { ...state, phase }, done: true })
   if (s.now >= plan.expires) return end("expired")
   if (s.changed || s.interrupted) return end(s.interrupted ? "interrupted" : "superseded")
@@ -262,7 +268,7 @@ export function step(plan: Plan, previous: State | null, s: Snapshot) {
     }
   }
   if (s.now < state.due!) return { state }
-  const prompt = `[Nightshift] ${state.sends ? "Resume from existing progress" : "Start now"}. Do not reschedule. Stop when finished or blocked. Task:\n${plan.task}`
+  const prompt = state.sends ? "Continue" : plan.task!
   return {
     state: { ...state, phase: "running", sends: state.sends + 1, sentAt: s.now, due: null },
     send: { prompt },

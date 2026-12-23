@@ -157,12 +157,12 @@ test("switch is persisted before dispatch, never overrides takeover and does not
 })
 test("restored jobs wait, count distinct windows, send exactly one resume and stop", () => {
   const first = step(plan, null, idle)
-  expect(first).toHaveProperty("send")
+  expect(first).toHaveProperty("send", { prompt: plan.task })
   const waiting = step(plan, persist(first), failure)
   expect(waiting.state.hits).toBe(1)
   expect(step(plan, persist(waiting), { ...failure, now: reset })).not.toHaveProperty("send")
   const resumed = step(plan, persist(waiting), { ...failure, now: reset + minute })
-  expect(resumed).toHaveProperty("send")
+  expect(resumed).toHaveProperty("send", { prompt: "Continue" })
   expect(step(plan, persist(resumed), { ...failure, now: reset + minute })).not.toHaveProperty("send")
   const duplicate = step(plan, persist(resumed), {
     ...failure,
@@ -182,6 +182,21 @@ test("restored jobs wait, count distinct windows, send exactly one resume and st
   })
   expect(second).toMatchObject({ done: true, state: { phase: "limit reached", hits: 2 } })
   expect(second).not.toHaveProperty("send")
+})
+test("attached jobs send nothing until a limit resets", () => {
+  const { task, ...rest } = plan
+  const attached: Plan = { ...rest, attached: true }
+  const working = step(attached, null, { ...idle, own: true, busy: true })
+  expect(working).toEqual({ state: { phase: "running", hits: 0, sends: 1, sentAt: now } })
+  expect(step(attached, persist(working), { ...idle, own: true })).toMatchObject({
+    done: true,
+    state: { phase: "finished or awaiting input" },
+  })
+  const waiting = step(attached, null, failure)
+  expect(waiting.state).toMatchObject({ phase: "waiting", hits: 1, due: reset + minute })
+  expect(step(attached, persist(waiting), { ...failure, now: reset + minute })).toHaveProperty("send", {
+    prompt: "Continue",
+  })
 })
 test("skip busy sessions and stop for user takeover, success, interruption or deadline", () => {
   expect(step(plan, null, { ...idle, busy: true })).not.toHaveProperty("send")

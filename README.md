@@ -5,18 +5,21 @@ top-level session, with no daemon, extra credentials or model calls for polling.
 
 ## Use
 
-Ask an agent: “Refactor the importer and run the tests. Start at midnight and
-stop after two five-hour limits or when done.” Check that it returns an `aut_…`
-ID. Or schedule directly without a planning model call:
+Ask an agent: “Refactor the importer and run the tests. Keep going through
+limit resets, stop after two five-hour limits.” It turns on auto-resume and
+starts working in the same turn; after each reset the session gets “Continue”.
+To start later, say so: “Start at midnight.” Or skip the planning model call:
 
 ```
+/nightshift 2 Refactor the importer and run the tests.
 /nightshift midnight 2 Refactor the importer and run the tests.
 /nightshift midnight 2 --weekly=wait --daily=stop Finish the migration.
-/nightshift now 3 --weekly=switch:openai/gpt-6.3-astra --hours=24 Finish the tests.
+/nightshift 3 --weekly=switch:openai/gpt-6.3-astra --hours=24 Finish the tests.
 /nightshift cancel
 ```
 
-Starts accept `now`, `midnight`, `HH:MM` (next occurrence), or `YYYY-MM-DDTHH:MM`.
+Start is optional and defaults to now. A later start is `midnight`, `HH:MM` (next
+occurrence), or `YYYY-MM-DDTHH:MM`.
 The server's local zone is the default. The `nightshift_schedule` tool also takes
 `timezone`, `hours` (deadline for new prompts), and `mode`. A minute timer
 checks for work, so delivery can be about a minute late. The default deadline is
@@ -28,8 +31,8 @@ dispatches; stop an already running turn separately.
 Use OpenCode's Automations view or `automation.list`, `pause`, `resume`, and
 `delete` to manage jobs. To change a schedule cancel and recreate it. Check
 from another session: a new user prompt in the scheduled session takes over.
-Tool `nightshift.status` returns the current session's job state. The task is
-stored in the automation arguments. Keep the service running and machine awake.
+Tool `nightshift.status` returns the current session's job state. The task of a
+later start is stored in the automation arguments. Keep the service running and machine awake.
 
 ## Window policies
 
@@ -57,7 +60,7 @@ recognized limit can trigger `stop` or `switch` without a reset time.
 
 ## How it stops
 
-The first dispatch starts work; two distinct limit hits allow one reset and
+Work starts once; two distinct limit hits allow one reset and
 resume. The plugin waits a minute past a known reset and caps total dispatches
 at three times the requested limit count plus one per day of the scheduling
 period when policies are supplied. It uses native automation state and

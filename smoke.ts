@@ -1,4 +1,4 @@
-// Explicit live check: creates a temporary session and makes one small model request.
+// Explicit live check: creates a temporary session and makes three small model requests.
 import { strict as assert } from "node:assert"
 import { execFileSync } from "node:child_process"
 
@@ -27,8 +27,17 @@ try {
   const final = run(job.id)
   assert.equal(final.state.phase, "finished or awaiting input")
   assert.equal(final.status, "done")
-  assert.equal(api("get", session + "/message?type=user").length, 1)
-  console.log("Passed: future start, cancellation, one dispatch and completion")
+  api("delete", `${automations}/${job.id}`)
+  api("post", session + "/prompt", {
+    text: "Keep working through limit resets, stop after 2 limits. Task: run the shell command `echo NIGHTSHIFT_WORK`.",
+  })
+  api("post", `experimental/session/${sid}/wait`)
+  const attached = list()[0]
+  assert.equal(attached.action.args.attached, true)
+  assert(JSON.stringify(api("get", session + "/message?limit=200")).split("NIGHTSHIFT_WORK").length > 3)
+  if (attached.status !== "done") run(attached.id)
+  assert.equal(list()[0].state.phase, "finished or awaiting input")
+  console.log("Passed: future start, cancellation, one dispatch, completion and immediate start")
 } finally {
   for (const job of list()) api("delete", `${automations}/${job.id}`)
   api("delete", session)

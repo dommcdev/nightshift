@@ -18,8 +18,8 @@ const empty = { type: "object", properties: {}, additionalProperties: false } as
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
 type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"]
 type Request = {
-  task: string
-  start: string
+  task?: string
+  start?: string
   limits: number
   timezone?: string
   mode?: Plan["mode"]
@@ -58,7 +58,7 @@ export default {
       )
     }
 
-    async function schedule(sessionID: SessionID, req: Request) {
+    async function schedule(sessionID: SessionID, req: Request, attached = false) {
       const { task, limits, timezone = zone, mode = "five-hour", policies } = req
       const hours =
         req.hours ??
@@ -73,7 +73,7 @@ export default {
         if (value.startsWith("switch:")) await fallback(value.slice(7))
       }
       if (
-        !task?.trim() ||
+        (!attached && !task?.trim()) ||
         !Number.isInteger(limits) ||
         limits < 1 ||
         limits > 30 ||
@@ -83,7 +83,6 @@ export default {
         !["provider", "five-hour"].includes(mode)
       )
         throw Error("Specify a task, 1–30 windows and 1–720 hours")
-      const start = startTime(req.start, timezone, Date.now())
       if (creating.has(sessionID)) throw Error("Schedule already being created")
       creating.add(sessionID)
       try {
@@ -94,8 +93,12 @@ export default {
           throw Error("Use an unarchived local top-level session")
         const messages = await ctx.session.context({ sessionID })
         const user = messages.findLast((m) => m.type === "user")?.id ?? ""
+        const now = Date.now()
+        const start = attached
+          ? stamp(session.time.busy) || now
+          : startTime(req.start ?? "now", timezone, now)
         const plan: Plan = {
-          task,
+          ...(attached ? { attached } : { task }),
           start,
           mode,
           limits,
@@ -103,7 +106,7 @@ export default {
           zone: timezone,
           ...(policies && { policies }),
           model: modelKey(session.model),
-          expires: start + hours * 60 * minute,
+          expires: Math.max(start, now) + hours * 60 * minute,
         }
         const job = await automation.create({
           sessionID,
@@ -112,17 +115,19 @@ export default {
           action: { type: "code", code, args: plan },
           expires: new Date(plan.expires).toISOString(),
         })
+        if (attached)
+          return `Auto-resume is on (${job.id}): this session continues after resets, up to ${limits} ${mode} limit(s) within ${hours}h. Do the work now, in this turn.`
         return `Scheduled ${job.id} at ${new Date(start).toLocaleString("en-US", { timeZone: timezone })} (${timezone}), ${limits} ${mode} limit(s), ${hours}h dispatch deadline. End your turn now; do not begin work.`
       } finally {
         creating.delete(sessionID)
       }
     }
 
-    // Retain ownership across context compaction, which can remove the triggering message.
+    // Runs for user prompts only: automation prompts are synthetic messages. Stored because
+    // context compaction can remove the message.
     await ctx.session.hook("prompt", async (event) => {
-      const owner = (event.metadata?.automation as { id?: string })?.id
       for (const job of await jobs(event.sessionID)) {
-        if (job.status !== "done") await ctx.storage.set(`owner/${job.id}`, owner === job.id ? "job" : "user")
+        if (job.status !== "done") await ctx.storage.set(`owner/${job.id}`, "user")
       }
     })
     await ctx.session.hook("http.response", async (event) => {
@@ -148,7 +153,7 @@ export default {
     await ctx.session.hook("retry", async (event) => {
       if (!event.decision.retry) return
       const job = (await jobs(event.sessionID)).find(
-        (j) => j.status === "active" && j.progress?.phase === "running",
+        (j) => j.status === "active" && (j.progress ? j.progress.phase === "running" : j.plan.attached),
       )
       if (job && policy(job.plan, await evidence(event.sessionID, event.error, Date.now()), Date.now()))
         event.decision = { retry: false }
@@ -158,7 +163,7 @@ export default {
       editor.add({
         name: "nightshift",
         description:
-          "Schedule without a model: /nightshift midnight 2 task description, or /nightshift cancel",
+          "Work through limit resets: /nightshift 2 task description, /nightshift midnight 2 task description, or /nightshift cancel",
         async execute({ sessionID, prompt }) {
           if (prompt.text.trim() === "cancel") {
             for (const job of await jobs(sessionID)) {
@@ -168,8 +173,8 @@ export default {
             }
             return
           }
-          const match = /^(\S+)\s+(\d+)\s+([\s\S]+)/.exec(prompt.text.trim())
-          if (!match) throw Error("Usage: /nightshift <midnight|now|HH:MM|YYYY-MM-DDTHH:MM> <windows> <task>")
+          const match = /^(?:(now|midnight|\d\d:\d\d|\d{4}-\S+)\s+)?(\d+)\s+([\s\S]+)/.exec(prompt.text.trim())
+          if (!match) throw Error("Usage: /nightshift [midnight|HH:MM|YYYY-MM-DDTHH:MM] <windows> <task>")
           let task = match[3]
           const options: Pick<Request, "policies" | "hours"> = {}
           while (task.startsWith("--")) {
@@ -194,17 +199,21 @@ export default {
       editor.add({
         name: "nightshift_schedule",
         description:
-          "For explicit requests to schedule work across usage resets or run until N five-hour limits. Schedule this session once, then end the turn. Do not execute the task early. Use automation.pause/resume/delete on the returned ID.",
+          "Keep this session working through usage limit resets, when the user asks for that. By default work starts now: omit start, call this once, then do the work in this same turn; the session is told to continue after each reset. Set start only if the user asked to begin later; then end the turn without starting the task. Use automation.pause/resume/delete on the returned ID.",
         input: {
           type: "object",
           additionalProperties: false,
-          required: ["task", "start", "limits"],
+          required: ["limits"],
           properties: {
             task: {
               type: "string",
-              description: "Actual task, including constraints, without scheduling instructions",
+              description: "Only with start: the prompt to send then, without scheduling instructions",
             },
-            start: { type: "string", description: "now, midnight, HH:MM or YYYY-MM-DDTHH:MM" },
+            start: {
+              type: "string",
+              description:
+                "Omit to start now. Only for a later start the user asked for: midnight, HH:MM or YYYY-MM-DDTHH:MM",
+            },
             limits: {
               type: "integer",
               minimum: 1,
@@ -235,7 +244,8 @@ export default {
         },
         options: { codemode: false },
         async execute(input, call) {
-          return { content: await schedule(call.sessionID, input as Request) }
+          const req = input as Request
+          return { content: await schedule(call.sessionID, req, !req.start || req.start === "now") }
         },
       })
       editor.namespace({
@@ -285,7 +295,8 @@ export default {
           const messages = busy ? [] : await ctx.session.context({ sessionID })
           const user = messages.findLast((m) => m.type === "user")
           const owner = await ctx.storage.get(`owner/${job.id}`)
-          const own = user ? (user.metadata?.automation as { id?: string })?.id === job.id : owner === "job"
+          // The session went busy after the last prompt was sent, so the turn is this job's.
+          const own = stamp(session.time.busy) >= (progress?.sentAt ?? plan.start)
           const last = messages.findLast((m) => m.type === "assistant")
           const idle = messages.findLast((m) => m.type === "idle")
           const error = idle?.error ?? last?.error
@@ -301,7 +312,7 @@ export default {
               owner === "user" ||
               !!session.time.archived ||
               (model !== (progress?.model ?? plan.model) && model !== progress?.target) ||
-              (!busy && !!user && !own && user.id !== plan.user),
+              (!!user && user.id !== plan.user),
             failed: session.outcome === "failed" || !!error,
             error: error && (await evidence(sessionID, error, time)),
             id: idle?.id ?? last?.id,
