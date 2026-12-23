@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import {
   codexWindow,
+  initial,
   minute,
   policy,
   startTime,
@@ -20,7 +21,7 @@ type SessionID = Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"]
 type Request = {
   task?: string
   start?: string
-  limits: number
+  limits?: number
   timezone?: string
   mode?: Plan["mode"]
   hours?: number
@@ -60,9 +61,7 @@ export default {
 
     async function schedule(sessionID: SessionID, req: Request, attached = false) {
       const { task, limits, timezone = zone, mode = "five-hour", policies } = req
-      const hours =
-        req.hours ??
-        limits * 5 + 1 + (policies?.weekly === "wait" ? 169 : 0) + (policies?.daily === "wait" ? 25 : 0)
+      const hours = req.hours ?? 720
       for (const [kind, value] of Object.entries(policies ?? {})) {
         if (
           !kinds.some((k) => k === kind) ||
@@ -74,9 +73,7 @@ export default {
       }
       if (
         (!attached && !task?.trim()) ||
-        !Number.isInteger(limits) ||
-        limits < 1 ||
-        limits > 30 ||
+        (limits !== undefined && (!Number.isInteger(limits) || limits < 1 || limits > 30)) ||
         !Number.isFinite(hours) ||
         hours < 1 ||
         hours > 720 ||
@@ -86,13 +83,9 @@ export default {
       if (creating.has(sessionID)) throw Error("Schedule already being created")
       creating.add(sessionID)
       try {
-        if ((await jobs(sessionID)).some((j) => j.status !== "done"))
-          throw Error("Cancel the existing Nightshift job first")
         const session = await ctx.session.get({ sessionID })
         if (session.parentID || session.time.archived)
           throw Error("Use an unarchived local top-level session")
-        const messages = await ctx.session.context({ sessionID })
-        const user = messages.findLast((m) => m.type === "user")?.id ?? ""
         const now = Date.now()
         const start = attached
           ? stamp(session.time.busy) || now
@@ -101,35 +94,36 @@ export default {
           ...(attached ? { attached } : { task }),
           start,
           mode,
-          limits,
-          user,
+          ...(limits && { limits }),
           zone: timezone,
           ...(policies && { policies }),
-          model: modelKey(session.model),
           expires: Math.max(start, now) + hours * 60 * minute,
         }
+        const old = await jobs(sessionID)
+        const until = limits ? `stop after ${limits} limit(s)` : "until cancelled"
         const job = await automation.create({
           sessionID,
-          name: `Nightshift · ${(session.title ?? sessionID).slice(0, 60)} · ${limits} ${mode} window(s)`,
+          name: `Nightshift · ${(session.title ?? sessionID).slice(0, 60)} · ${until}`,
           trigger: { type: "every", every: "1 minute", tz: timezone },
           action: { type: "code", code, args: plan },
           expires: new Date(plan.expires).toISOString(),
         })
+        // A new request replaces the session's previous job.
+        for (const j of old) if (j.status !== "done") await automation.delete({ automationID: j.id })
         if (attached)
-          return `Auto-resume is on (${job.id}): this session continues after resets, up to ${limits} ${mode} limit(s) within ${hours}h. Do the work now, in this turn.`
-        return `Scheduled ${job.id} at ${new Date(start).toLocaleString("en-US", { timeZone: timezone })} (${timezone}), ${limits} ${mode} limit(s), ${hours}h dispatch deadline. End your turn now; do not begin work.`
+          return `Auto-resume is on (${job.id}): this session continues after limit resets, ${until}, for at most ${hours}h. Do the work now, in this turn.`
+        return `Scheduled ${job.id} at ${new Date(start).toLocaleString("en-US", { timeZone: timezone })} (${timezone}), ${until}, for at most ${hours}h. End your turn now; do not begin work.`
       } finally {
         creating.delete(sessionID)
       }
     }
 
-    // Runs for user prompts only: automation prompts are synthetic messages. Stored because
-    // context compaction can remove the message.
-    await ctx.session.hook("prompt", async (event) => {
-      for (const job of await jobs(event.sessionID)) {
-        if (job.status !== "done") await ctx.storage.set(`owner/${job.id}`, "user")
-      }
-    })
+    async function cancel(sessionID: SessionID) {
+      const active = (await jobs(sessionID)).filter((j) => j.status !== "done")
+      for (const job of active) await automation.delete({ automationID: job.id })
+      return active.length
+    }
+
     await ctx.session.hook("http.response", async (event) => {
       if (event.response.status !== 429 || event.model.providerID !== "openai") return
       const hint = codexWindow(event.response.headers)
@@ -153,7 +147,7 @@ export default {
     await ctx.session.hook("retry", async (event) => {
       if (!event.decision.retry) return
       const job = (await jobs(event.sessionID)).find(
-        (j) => j.status === "active" && (j.progress ? j.progress.phase === "running" : j.plan.attached),
+        (j) => j.status === "active" && (j.progress ?? initial(j.plan)).phase !== "scheduled",
       )
       if (job && policy(job.plan, await evidence(event.sessionID, event.error, Date.now()), Date.now()))
         event.decision = { retry: false }
@@ -163,18 +157,14 @@ export default {
       editor.add({
         name: "nightshift",
         description:
-          "Work through limit resets: /nightshift 2 task description, /nightshift midnight 2 task description, or /nightshift cancel",
+          "Work through limit resets: /nightshift task, /nightshift midnight 2 task (start at midnight, stop after 2 limits), or /nightshift cancel",
         async execute({ sessionID, prompt }) {
           if (prompt.text.trim() === "cancel") {
-            for (const job of await jobs(sessionID)) {
-              if (job.status === "done") continue
-              await automation.delete({ automationID: job.id })
-              await ctx.storage.remove(`owner/${job.id}`)
-            }
+            await cancel(sessionID)
             return
           }
-          const match = /^(?:(now|midnight|\d\d:\d\d|\d{4}-\S+)\s+)?(\d+)\s+([\s\S]+)/.exec(prompt.text.trim())
-          if (!match) throw Error("Usage: /nightshift [midnight|HH:MM|YYYY-MM-DDTHH:MM] <windows> <task>")
+          const match = /^(?:(now|midnight|\d\d:\d\d|\d{4}-\S+)\s+)?(?:(\d+)\s+)?([\s\S]+)/.exec(prompt.text.trim())
+          if (!match) throw Error("Usage: /nightshift [midnight|HH:MM|YYYY-MM-DDTHH:MM] [limits] <task>")
           let task = match[3]
           const options: Pick<Request, "policies" | "hours"> = {}
           while (task.startsWith("--")) {
@@ -191,7 +181,7 @@ export default {
               }
             task = flag[3]
           }
-          await schedule(sessionID, { start: match[1], limits: Number(match[2]), task, ...options })
+          await schedule(sessionID, { start: match[1], limits: match[2] ? Number(match[2]) : undefined, task, ...options })
         },
       })
     })
@@ -199,11 +189,10 @@ export default {
       editor.add({
         name: "nightshift_schedule",
         description:
-          "Keep this session working through usage limit resets, when the user asks for that. By default work starts now: omit start, call this once, then do the work in this same turn; the session is told to continue after each reset. Set start only if the user asked to begin later; then end the turn without starting the task. Use automation.pause/resume/delete on the returned ID.",
+          "Keep this session working through usage limit resets, when the user asks for that. By default work starts now: omit start, call this once, then do the work in this same turn; the session is told to continue after each reset. Set start only if the user asked to begin later; then end the turn without starting the task. It stays on across turns, user messages and interruptions until cancelled: when the user asks to cancel or stop it, call tools.nightshift.cancel({}) in execute. Don't cancel it on your own, including when the task is done.",
         input: {
           type: "object",
           additionalProperties: false,
-          required: ["limits"],
           properties: {
             task: {
               type: "string",
@@ -219,26 +208,26 @@ export default {
               minimum: 1,
               maximum: 30,
               description:
-                "Stop on this many distinct counted hits, before switching or waiting. Explicit daily/weekly policies do not consume this budget.",
+                "Only if the user gave a number: end the job at this many limit hits. Omit to continue until cancelled.",
             },
             timezone: { type: "string", description: `IANA timezone, default ${zone}` },
             mode: {
               type: "string",
               enum: ["five-hour", "provider"],
               description:
-                "Default five-hour requires explicit window evidence. provider accepts other subscription resets, including daily.",
+                "What limits counts. Default five-hour leaves out daily and weekly limits; provider counts them too, unless they have a policy.",
             },
             policies: {
               type: "object",
               additionalProperties: false,
               description:
-                "Independent window policies. By default wait for five-hour resets and stop on daily/weekly limits. Specify exact fallback only for an explicit model switch.",
+                "Independent window policies. By default wait for every reset. Specify exact fallback only for an explicit model switch.",
               properties: { fiveHour: rule, daily: rule, weekly: rule },
             },
             hours: {
               type: "number",
               description:
-                "Deadline for dispatches after start. Default 5 × limits + 1 hours, plus 169h for weekly wait and 25h for daily wait.",
+                "Only if the user gave a deadline: hours after start when the job ends. Default and maximum 720.",
             },
           },
         },
@@ -274,6 +263,15 @@ export default {
         },
       })
       editor.add({
+        name: "cancel",
+        description: "Cancel this session's Nightshift auto-resume. Only when the user asks.",
+        input: empty,
+        options: { namespace: "nightshift", codemode: true },
+        async execute(_, call) {
+          return { content: `Cancelled ${await cancel(call.sessionID)} job(s)` }
+        },
+      })
+      editor.add({
         name: "check",
         description:
           "Scheduled check for Nightshift automations. Can apply the job's configured model fallback.",
@@ -285,34 +283,23 @@ export default {
           if (!job) throw Error("Not a Nightshift automation")
           const { plan, progress } = job
           const now = Date.now()
-          const due = progress?.due ?? plan.start
-          if (now < due)
-            return {
-              content: JSON.stringify({ state: progress ?? { phase: "scheduled", hits: 0, sends: 0, due } }),
-            }
+          const state = progress ?? initial(plan)
+          if (now < (state.due ?? 0) && state.phase === "scheduled")
+            return { content: JSON.stringify({ state }) }
           const session = await ctx.session.get({ sessionID })
           const busy = stamp(session.time.busy) > stamp(session.time.idle)
           const messages = busy ? [] : await ctx.session.context({ sessionID })
-          const user = messages.findLast((m) => m.type === "user")
-          const owner = await ctx.storage.get(`owner/${job.id}`)
-          // The session went busy after the last prompt was sent, so the turn is this job's.
-          const own = stamp(session.time.busy) >= (progress?.sentAt ?? plan.start)
           const last = messages.findLast((m) => m.type === "assistant")
           const idle = messages.findLast((m) => m.type === "idle")
           const error = idle?.error ?? last?.error
           const time = stamp(idle?.time.created ?? last?.time.completed ?? last?.time.created)
           const model = modelKey(session.model)
-          const result = step(plan, progress ?? null, {
+          const result = step(plan, state, {
             model: model || modelKey(last?.model),
             now,
             busy,
-            own,
-            interrupted: !busy && session.outcome === "interrupted",
-            changed:
-              owner === "user" ||
-              !!session.time.archived ||
-              (model !== (progress?.model ?? plan.model) && model !== progress?.target) ||
-              (!!user && user.id !== plan.user),
+            archived: !!session.time.archived,
+            interrupted: session.outcome === "interrupted",
             failed: session.outcome === "failed" || !!error,
             error: error && (await evidence(sessionID, error, time)),
             id: idle?.id ?? last?.id,
@@ -326,7 +313,6 @@ export default {
             if (
               modelKey(current.model) === model &&
               stamp(current.time.busy) === stamp(session.time.busy) &&
-              (await ctx.storage.get(`owner/${job.id}`)) !== "user" &&
               Date.now() < plan.expires
             )
               await ctx.session.switchModel({ sessionID, model: target })

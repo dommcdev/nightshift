@@ -172,8 +172,8 @@ export function policy(plan: Plan, error: Failure, at: number) {
   const limit = detect(error, at, plan.zone)
   if (!limit) return
   const override = limit.kind && plan.policies?.[limit.kind]
-  const counted = limit.kind === "fiveHour" || (!override && plan.mode === "provider")
-  return { ...limit, counted, action: override ?? (counted ? "wait" : "stop") }
+  const counted = !limit.kind || limit.kind === "fiveHour" || (!override && plan.mode === "provider")
+  return { ...limit, counted, action: override ?? "wait" }
 }
 
 export type Plan = {
@@ -181,10 +181,8 @@ export type Plan = {
   // Work began in the turn that created the job, so there is no first prompt to send.
   attached?: boolean
   start: number
-  limits: number
+  limits?: number
   mode: "five-hour" | "provider"
-  model: string
-  user: string
   expires: number
   zone?: string
   policies?: Policies
@@ -193,8 +191,7 @@ export type State = {
   phase: string
   hits: number
   sends: number
-  reset?: number
-  due?: number
+  due?: number | null
   failure?: string
   sentAt?: number
   resets?: Record<string, number>
@@ -205,8 +202,7 @@ export type State = {
 export type Snapshot = {
   now: number
   busy: boolean
-  changed: boolean
-  own: boolean
+  archived: boolean
   interrupted: boolean
   failed: boolean
   error?: Failure
@@ -214,63 +210,53 @@ export type Snapshot = {
   time: number
   model?: string
 }
+export const initial = (plan: Plan): State =>
+  plan.attached
+    ? { phase: "watching", hits: 0, sends: 0 }
+    : { phase: "scheduled", hits: 0, sends: 0, due: plan.start }
+
+// The job outlives turns: it watches the session, whoever prompts it, and only acts on usage limits.
 export function step(plan: Plan, previous: State | null, s: Snapshot) {
-  const state: State = previous
-    ? { ...previous }
-    : plan.attached
-      ? { phase: "running", hits: 0, sends: 1, sentAt: plan.start }
-      : { phase: "scheduled", hits: 0, sends: 0, due: plan.start }
+  const state: State = previous ? { ...previous } : initial(plan)
   const end = (phase: string) => ({ state: { ...state, phase }, done: true })
+  const watch = (phase = "watching") => ({ state: { ...state, phase, due: null, target: undefined } })
+  const send = (prompt: string) => ({
+    state: { ...watch().state, sends: state.sends + 1, sentAt: s.now },
+    send: { prompt },
+  })
   if (s.now >= plan.expires) return end("expired")
-  if (s.changed || s.interrupted) return end(s.interrupted ? "interrupted" : "superseded")
+  if (s.archived) return end("archived")
   if (s.busy) return { state }
-  if (state.sends && !s.own) {
-    if (s.now - state.sentAt! > 5 * minute) return end("delivery unconfirmed")
+  if (state.phase === "scheduled") return s.now < state.due! ? { state } : send(plan.task!)
+  if (!s.id || s.time < (state.sentAt ?? plan.start)) return { state }
+  if (s.id === state.failure) {
+    if (state.phase === "waiting" && s.now >= state.due!) return send("Continue")
+    if (state.phase === "switching") {
+      if (s.model === state.target) return send("Continue")
+      // The user picked another model before the switch happened.
+      if (s.model !== state.model) return watch()
+    }
     return { state }
   }
-  if (state.phase === "switching") {
-    if (!state.target || s.id !== state.failure || !s.failed) return end("superseded")
-    if (s.model !== state.target) return { state }
-    state.model = state.target
-    delete state.target
-    state.due = s.now
-  } else if (state.phase === "running" || state.phase === "waiting") {
-    if (s.time < state.sentAt!) return s.now - state.sentAt! > 5 * minute ? end("no result") : { state }
-    if (!s.failed) return end("finished or awaiting input")
-    if (!s.error || !s.id) return end("unrecognized error")
-    if (s.id !== state.failure) {
-      const limit = policy(plan, s.error, s.time)
-      if (!limit) return end("not a recognized usage window")
-      const { action, reset, counted } = limit
-      state.kind = limit.kind ?? "provider"
-      if (action === "stop") return end(`stopped: ${state.kind}`)
-      if (!reset && action === "wait") return end("unknown reset time")
-      const key = `${state.model ?? plan.model}:${state.kind}`
-      const prior = state.resets ? state.resets[key] : state.reset
-      if (counted && (!prior || !reset || reset > prior + 2 * minute)) state.hits++
-      if (reset) state.resets = { ...state.resets, [key]: Math.max(prior ?? 0, reset) }
-      if (state.hits >= plan.limits) return end("limit reached")
-      if (
-        state.sends >=
-        plan.limits * 3 + (plan.policies ? Math.ceil((plan.expires - plan.start) / (24 * hour)) : 0)
-      )
-        return end("retry cap")
-      state.failure = s.id
-      if (action.startsWith("switch:")) {
-        const target = action.slice(7)
-        if (target === (s.model || state.model || plan.model)) return end("fallback exhausted")
-        return { state: { ...state, phase: "switching", target } }
-      }
-      state.reset = state.resets![key]
-      state.due = Math.max(state.reset + minute, state.sentAt! + 2 * minute)
-      if (state.due >= plan.expires) return end("reset after deadline")
-      state.phase = "waiting"
-    }
-  }
-  if (s.now < state.due!) return { state }
-  const prompt = state.sends ? "Continue" : plan.task!
-  return {
-    state: { ...state, phase: "running", sends: state.sends + 1, sentAt: s.now, due: null },
-    send: { prompt },
-  }
+
+  // A newer turn ended, so any earlier wait no longer applies.
+  const limit = s.failed && !s.interrupted && s.error && policy(plan, s.error, s.time)
+  if (!limit) return watch()
+  const { action, reset, counted } = limit
+  state.failure = s.id
+  state.model = s.model
+  state.kind = limit.kind ?? "provider"
+  if (action === "stop") return end(`stopped: ${state.kind}`)
+  const key = `${s.model}:${state.kind}`
+  const prior = state.resets?.[key]
+  const fresh = !prior || !reset || reset > prior + 2 * minute
+  if (counted && fresh) state.hits++
+  if (reset) state.resets = { ...state.resets, [key]: Math.max(prior ?? 0, reset) }
+  if (plan.limits && state.hits >= plan.limits) return end("limit reached")
+  if (action.startsWith("switch:") && action.slice(7) !== s.model)
+    return { state: { ...state, phase: "switching", target: action.slice(7), due: null } }
+  if (!reset) return watch("watching: unknown reset time")
+  // Failing again in a window that should have reset means the reset time was wrong, so back off.
+  const due = Math.max(state.resets![key] + minute, s.time + (fresh ? 2 : 15) * minute)
+  return { state: { ...state, phase: "waiting", due, target: undefined } }
 }

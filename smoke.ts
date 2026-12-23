@@ -1,4 +1,4 @@
-// Explicit live check: creates a temporary session and makes three small model requests.
+// Explicit live check: creates a temporary session and makes a few small model requests.
 import { strict as assert } from "node:assert"
 import { execFileSync } from "node:child_process"
 
@@ -22,22 +22,27 @@ try {
   assert.equal(list().length, 0)
   schedule("now 2 Reply with only NIGHTSHIFT_OK")
   const job = list()[0]
-  assert.equal(run(job.id).state.phase, "running")
+  assert.equal(run(job.id).state.sends, 1)
   api("post", `experimental/session/${sid}/wait`)
   const final = run(job.id)
-  assert.equal(final.state.phase, "finished or awaiting input")
-  assert.equal(final.status, "done")
-  api("delete", `${automations}/${job.id}`)
+  assert.equal(final.state.phase, "watching")
+  assert.equal(final.status, "active")
+  schedule("cancel")
   api("post", session + "/prompt", {
-    text: "Keep working through limit resets, stop after 2 limits. Task: run the shell command `echo NIGHTSHIFT_WORK`.",
+    text: "Keep working through limit resets. Task: run the shell command `echo NIGHTSHIFT_WORK`.",
   })
   api("post", `experimental/session/${sid}/wait`)
   const attached = list()[0]
   assert.equal(attached.action.args.attached, true)
   assert(JSON.stringify(api("get", session + "/message?limit=200")).split("NIGHTSHIFT_WORK").length > 3)
-  if (attached.status !== "done") run(attached.id)
-  assert.equal(list()[0].state.phase, "finished or awaiting input")
-  console.log("Passed: future start, cancellation, one dispatch, completion and immediate start")
+  assert.equal(attached.action.args.limits, undefined)
+  api("post", session + "/prompt", { text: "Reply with only OK." })
+  api("post", `experimental/session/${sid}/wait`)
+  assert.equal(run(attached.id).status, "active")
+  api("post", session + "/prompt", { text: "Cancel nightshift." })
+  api("post", `experimental/session/${sid}/wait`)
+  assert.equal(list().length, 0)
+  console.log("Passed: future start, cancellation, one dispatch, immediate start, user message and cancellation by the agent")
 } finally {
   for (const job of list()) api("delete", `${automations}/${job.id}`)
   api("delete", session)
